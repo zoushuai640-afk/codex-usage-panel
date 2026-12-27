@@ -11,6 +11,7 @@ import threading
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from server import ThreadingHTTPServer as HTTPServer
 
@@ -83,6 +84,15 @@ class PanelTests(unittest.TestCase):
         self.assertAlmostEqual(cost_usd("gpt-6.1-terra", {"input_tokens": 300000, "cached_input_tokens": 100000, "output_tokens": 1000}), .4175)
         self.assertIsNone(cost_usd("unknown-model", {}))
 
+    def test_gpt_62_standard_pricing(self):
+        usage = {"input_tokens": 10000, "cached_input_tokens": 3000,
+                 "cache_write_input_tokens": 2000, "output_tokens": 1000}
+        self.assertAlmostEqual(cost_usd("gpt-6.2-sol", usage), .0253)
+        self.assertAlmostEqual(cost_usd("gpt-6.2-astra", usage), .1012)
+
+        usage["input_tokens"] = 300000
+        self.assertAlmostEqual(cost_usd("gpt-6.2-astra", usage), 4.8224)
+
     def test_partial_line_and_incremental_refresh(self):
         self.append(event("task_started", turn_id="a"))
         raw = json.dumps(token(1000, 100)).encode()
@@ -113,6 +123,158 @@ class PanelTests(unittest.TestCase):
         self.assertIsNone(r.snapshot(142)["turn"]["recent_rate"])
         self.append(event("task_complete", at=143, turn_id="a", duration_ms=43000))
         self.assertIsNone(r.snapshot(144)["turn"]["recent_rate"])
+
+    def test_strip_first_sample_and_long_wait(self):
+        def sample(at, total, output):
+            return {**token(total, output), "timestamp": at}
+
+        self.append({"type": "turn_context", "payload": {"model": "gpt-6.3-astra"}},
+                    event("task_started", turn_id="a"), sample(110, 1000, 100),
+                    event("task_complete", at=110, turn_id="a", duration_ms=10000))
+        r = Rollout(self.log)
+        first = r.snapshot(111)["strip"]
+        self.assertEqual(first["rate"], 10)
+        self.assertEqual(first["speed_level"], "normal")
+        self.assertFalse(first["slow"])
+        self.assertTrue(first["held"])
+        self.assertAlmostEqual(first["cost_usd"], .00968)
+        self.append(event("task_started", at=120, turn_id="b"))
+        pending = r.snapshot(121)["strip"]
+        self.assertEqual(pending["rate"], 10)
+        self.assertEqual(pending["cost_usd"], first["cost_usd"])
+        self.assertTrue(pending["held"])
+        self.append(sample(130, 1500, 150))
+        equal = r.snapshot(131)["strip"]
+        self.assertEqual(equal["rate"], 5)
+        self.assertEqual(equal["speed_level"], "low")
+        self.assertFalse(equal["slow"])
+        self.assertFalse(equal["held"])
+        self.assertAlmostEqual(equal["total_usd"], first["cost_usd"] + equal["cost_usd"])
+        # A duplicate usage record during the long wait must not reset the clock.
+        self.append(sample(225, 1500, 150), sample(230, 1700, 210))
+        slow = r.snapshot(231)["strip"]
+        self.assertEqual(slow["previous_rate"], 10)
+        self.assertAlmostEqual(slow["rate"], .6)
+        self.assertEqual(slow["speed_level"], "low")
+        self.assertFalse(slow["slow"])
+        self.assertTrue(r.snapshot(265)["strip"]["held"])
+        self.assertEqual(r.snapshot(265)["strip"]["rate"], .6)
+        self.append(sample(270, 2800, 610))
+        self.assertFalse(r.snapshot(271)["strip"]["slow"])
+        self.append(event("task_complete", at=272, turn_id="b", duration_ms=152000))
+        finished = Rollout(self.log).snapshot(990)["strip"]
+        self.assertEqual(finished["rate"], 10)
+        self.assertTrue(finished["held"])
+        self.assertEqual(finished["previous_rate"], 10)
+
+    def test_speed_colors_require_distinct_samples_in_one_turn(self):
+        r = Rollout(self.log)
+        self.append(event("task_started", turn_id="a"))
+        for i, (output, level) in enumerate([(200, "fast"), (300, "normal"),
+                                             (399, "low"), (445, "low"),
+                                             (449, "critical"), (499, "low"),
+                                             (500, "low")], start=1):
+            self.append({**token(1000*i, output), "timestamp": 100+i*10})
+            for _ in range(2):
+                strip = r.snapshot(100+i*10)["strip"]
+                self.assertEqual(strip["speed_level"], level)
+                self.assertEqual(strip["slow"], level == "critical")
+        self.append(event("task_complete", at=171, turn_id="a", duration_ms=71000),
+                    event("task_started", at=180, turn_id="b"))
+        held = r.snapshot(185)["strip"]
+        self.assertTrue(held["held"])
+        self.assertEqual(held["speed_level"], "normal")
+        self.append({**token(8000, 510), "timestamp": 190})
+        self.assertEqual(r.snapshot(191)["strip"]["speed_level"], "low")
+
+    def test_context_hint_separates_window_input_and_price(self):
+        r = Rollout(self.log)
+        r.consume({"type":"turn_context", "payload":{"model":"gpt-6.3-astra"}})
+        r.consume(event("task_started", turn_id="a"))
+        total = 0
+        for i, (inp, window, hint) in enumerate([
+                (198_000, 258_400, None), (205_720, 258_400, "watch"),
+                (231_560, 258_400, "handoff"), (244_799, 475_000, None),
+                (244_800, 475_000, "handoff"), (272_000, 475_000, "handoff"),
+                (272_001, 475_000, "long")], 1):
+            total += inp + 1000
+            record = token(total, 1000*i, window)
+            record["payload"]["info"]["last_token_usage"] = {
+                "input_tokens": inp, "output_tokens": 1000, "total_tokens": inp+1000}
+            r.consume(record)
+            s = r.strip(110)
+            self.assertEqual(s["request_input"], inp)
+            self.assertEqual(s["context_hint"], hint)
+        r.consume(event("context_compacted"))
+        self.assertIsNone(r.strip(111)["context_hint"])
+        self.assertIsNone(r.strip(111)["request_input"])
+        self.assertIsNone(r.strip(111)["context_ratio"])
+
+    def test_astra_long_price_includes_cached_input_for_entire_request(self):
+        usage = {"input_tokens":272000, "cached_input_tokens":250000,
+                 "cache_write_input_tokens":2000, "output_tokens":1000}
+        self.assertAlmostEqual(cost_usd("gpt-6.3-astra", usage), .32)
+        usage["input_tokens"] += 1
+        self.assertAlmostEqual(cost_usd("gpt-6.3-astra", usage), .620016)
+
+    def test_real_compaction_record_clears_badge_and_uses_window_estimate(self):
+        r = Rollout(self.log)
+        record = token(300000, 50, 475000)
+        record["payload"]["info"]["last_token_usage"] = dict(record["payload"]["info"]["total_token_usage"])
+        self.append({"type":"turn_context","payload":{"model":"gpt-6.3-astra"}},record)
+        long = r.snapshot(101)["strip"]
+        self.assertEqual(long["context_hint"], "long")
+        self.append({"type":"compacted","payload":{}})
+        self.assertIsNone(r.snapshot(102)["strip"]["context_hint"])
+        record["payload"]["info"]["last_token_usage"] = {"input_tokens":0,"output_tokens":0,"total_tokens":24024}
+        self.append(record)
+        estimate = r.snapshot(103)["strip"]
+        self.assertIsNone(estimate["request_input"])
+        self.assertAlmostEqual(estimate["context_ratio"], 24024/475000)
+        self.assertIsNone(estimate["context_hint"])
+        self.assertEqual(long["total_usd"],estimate["total_usd"])
+
+    def test_fork_excludes_parent_from_cost_speed_and_new_totals(self):
+        shared = {"input_tokens": 500000, "cached_input_tokens": 400000,
+                  "output_tokens": 2000, "total_tokens":502000}
+        self.append({"type":"session_meta", "payload":{"forked_from_id":"parent"}},
+                    event("task_started", turn_id="fork"),
+                    {"type":"turn_context", "payload":{"model":"gpt-6.3-astra"}})
+        for i in (1,2):
+            usage = {"input_tokens":10000, "cached_input_tokens":2000,
+                     "output_tokens":200, "total_tokens":10200}
+            total = {k: shared[k]+i*v for k,v in usage.items()}
+            self.append(event("token_count", at=100+10*i,
+                              info={"total_token_usage":total, "last_token_usage":usage}))
+            s = Rollout(self.log).snapshot(100+10*i)
+            self.assertEqual(s["usage"]["total_tokens"], i*10200)
+            self.assertEqual(s["strip"]["rate"], 20)
+            self.assertEqual(s["turn"]["output_tokens"], i*200)
+            self.assertAlmostEqual(s["strip"]["total_usd"], .0728*i)
+            self.assertIsNone(s["strip"]["context_hint"])
+
+    def test_strip_never_imports_rates_from_other_titles_or_counter_resets(self):
+        other = self.home / "two.jsonl"
+        other.write_text(json.dumps(token(300, 60)) + "\n", encoding="utf8")
+        self.append(event("task_started", turn_id="a"), {**token(900, 10), "timestamp": 110})
+        with closing(sqlite3.connect(self.home / "state_5.sqlite")) as db, db:
+            db.execute("CREATE TABLE threads(id,name,title,rollout_path,archived,source)")
+            db.executemany("INSERT INTO threads VALUES(?,?,?,?,?,?)", [
+                ("a", "A", "prompt", str(self.log), 0, "vscode"),
+                ("b", "", "B", str(other), 0, "vscode"),
+                ("c", "A", "", str(other), 1, "vscode"),
+                ("d", "A", "", str(other), 0, "subagent"),
+                ("e", "同名", "", str(other), 0, "vscode"),
+                ("f", "同名", "", str(self.log), 0, "vscode")])
+        store = Store(self.home)
+        self.assertEqual(store.status("A")["rate"], 1)
+        self.assertEqual(store.status("B")["id"], "b")
+        self.assertIsNone(store.status("B")["rate"])
+        self.assertIsNone(store.status("A")["total_usd"])  # unpriced model
+        for title in ["同名", "prompt", "unknown", "", None]:
+            self.assertIsNone(store.status(title))
+        self.append({**token(350, 1), "timestamp": 130})
+        self.assertIsNone(store.status("A")["rate"])
 
     def test_reset_compaction_missing_timing_and_stale_state(self):
         self.append(token(1000, 100), event("task_started", turn_id="b"), token(500, 20), event("context_compacted"))
@@ -170,7 +332,15 @@ class PanelTests(unittest.TestCase):
                 self.assertEqual(json.loads(body)["app"], APP_ID)
                 self.assertNotIn("raw prompt", body)
                 self.assertNotIn(str(self.log), body)
+            with urlopen(base + "/api/status?" + urlencode({"title": "真实标题"})) as response:
+                strip = json.load(response)
+                self.assertEqual(strip["id"], "a")
+                self.assertNotIn("history", strip)
+                self.assertNotIn("threads", strip)
+            with urlopen(base + "/api/status") as response:
+                self.assertIsNone(json.load(response))
             for req in [Request(base + "/api", headers={"Host": "evil.test"}),
+                        Request(base + "/api/status", headers={"Sec-Fetch-Site": "cross-site"}),
                         Request(base + "/api", headers={"Origin": "https://evil.test"}),
                         Request(base + "/api", data=b"write"), Request(base + "/server.py")]:
                 with self.assertRaises(HTTPError):

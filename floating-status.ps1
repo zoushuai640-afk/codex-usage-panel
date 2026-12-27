@@ -1,219 +1,354 @@
+# Compatible with existing shortcuts. Selection always follows the foreground chat.
 param([string]$ThreadId = '')
 $ErrorActionPreference = 'Stop'
 $mutex = [Threading.Mutex]::new($false, 'Local\CodexTokenFloatingStatus')
-if (-not $mutex.WaitOne(0)) { exit 0 }
+try { if (-not $mutex.WaitOne(0)) { exit 0 } } catch [Threading.AbandonedMutexException] { }
 $runtime = Join-Path $PSScriptRoot 'runtime'
 New-Item -ItemType Directory -Path $runtime -Force | Out-Null
-$configPath = Join-Path $runtime 'floating-status.json'
-$script:config = @{ thread = ''; offsetX = 0; offsetY = 0 }
-if (Test-Path -LiteralPath $configPath) { $script:config = Get-Content $configPath -Raw | ConvertFrom-Json -AsHashtable }
-if ($script:config.anchorMode -ne 'conversation-top-v2') {
-    $script:config = @{ thread = $script:config.thread; offsetX = 0; offsetY = 0; anchorMode = 'conversation-top-v2' }
-}
-if ($ThreadId) { $script:config.thread = $ThreadId }
-$server = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList @('-NoProfile','-WindowStyle','Hidden','-File',('"'+(Join-Path $PSScriptRoot 'start-panel.ps1')+'"')) -WindowStyle Hidden -PassThru
-$server.WaitForExit() # Wait for the launcher only, not its persistent Python server.
-if ($server.ExitCode -ne 0) { throw '本地数据服务启动失败，请查看 runtime/server-error.log。' }
-Add-Type -AssemblyName PresentationFramework
+$server = Start-Process -FilePath (Join-Path $PSHOME 'pwsh.exe') -ArgumentList @('-NoProfile','-WindowStyle','Hidden','-File',('"'+(Join-Path $PSScriptRoot 'start-panel.ps1')+'"')) -WindowStyle Hidden -PassThru
+$server.WaitForExit()
+$serverExitCode = $server.ExitCode
+$server.Dispose()
+if ($serverExitCode -ne 0) { throw '本地数据服务启动失败，请查看 runtime/server-error.log。' }
+
 Add-Type @'
 using System;
 using System.Runtime.InteropServices;
 public static class TokenFloatNative {
-    [StructLayout(LayoutKind.Sequential)] public struct Rect {public int Left,Top,Right,Bottom;}
-    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out Rect r);
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
-    [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
-    [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
-    [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr z,int x,int y,int w,int t,uint f);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+    [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr h, IntPtr z,int x,int y,int w,int t,uint f);
+    [DllImport("user32.dll")] private static extern IntPtr GetDC(IntPtr h);
+    [DllImport("user32.dll")] private static extern int ReleaseDC(IntPtr h, IntPtr dc);
+    [DllImport("gdi32.dll")] private static extern uint GetPixel(IntPtr dc,int x,int y);
+
+    // Both UI Automation and the overlay use physical pixels, even on mixed-DPI desktops.
+    public static void Place(IntPtr h, int x, int y, int w, int height) {
+        IntPtr old = SetThreadDpiAwarenessContext(new IntPtr(-4));
+        try { SetWindowPos(h, IntPtr.Zero, x, y, w, height, 0x0014); }
+        finally { SetThreadDpiAwarenessContext(old); }
+    }
+    public static bool DarkAt(int x, int y) {
+        IntPtr dc = GetDC(IntPtr.Zero);
+        try {
+            uint rgb = GetPixel(dc, x, y);
+            return (rgb & 255) + 2*((rgb>>8)&255) + ((rgb>>16)&255) < 512;
+        } finally { ReleaseDC(IntPtr.Zero, dc); }
+    }
 }
 '@
+[void][TokenFloatNative]::SetThreadDpiAwarenessContext([IntPtr](-4))
+Add-Type -AssemblyName PresentationFramework
+# This process only draws a short transparent text strip. Avoid a separate D3D device.
+Add-Type -AssemblyName PresentationCore
+[System.Windows.Media.RenderOptions]::ProcessRenderMode = [System.Windows.Interop.RenderMode]::SoftwareOnly
 [xml]$xaml = @'
-<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="Codex 会话用量细条" WindowStyle="None" ResizeMode="NoResize" ShowInTaskbar="False" ShowActivated="False" Width="440" Height="54" Background="White" FontFamily="Segoe UI, Microsoft YaHei UI" TextOptions.TextFormattingMode="Display" UseLayoutRounding="True">
- <Border BorderBrush="#E3E5E8" BorderThickness="1" Padding="6,3">
-  <Grid>
-   <Grid.RowDefinitions><RowDefinition Height="20"/><RowDefinition Height="26"/></Grid.RowDefinitions>
-   <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="24"/><ColumnDefinition Width="20"/></Grid.ColumnDefinitions>
-   <StackPanel x:Name="TitleArea" Grid.ColumnSpan="3" Orientation="Horizontal" HorizontalAlignment="Center" Margin="44,0" Cursor="SizeAll">
-    <TextBlock x:Name="TitleText" Text="绑定会话 · 正在连接" Foreground="#62666C" FontSize="12" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" ToolTip="默认位于对话区顶部；拖动可微调，从菜单恢复默认位置。"/>
-    <TextBlock x:Name="ModelText" Margin="8,0,0,0" Foreground="#34383E" FontSize="12" VerticalAlignment="Center"/>
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+ Title="Codex 会话用量细条" WindowStyle="None" ResizeMode="NoResize" ShowInTaskbar="False" ShowActivated="False"
+ AllowsTransparency="True" Background="Transparent" Width="250" Height="28" FontSize="14"
+ FontFamily="Segoe UI Variable Text, Segoe UI" TextOptions.TextFormattingMode="Display" UseLayoutRounding="True">
+ <Window.Resources>
+  <Style TargetType="Path">
+   <Setter Property="StrokeThickness" Value="1.45"/>
+   <Setter Property="StrokeStartLineCap" Value="Round"/><Setter Property="StrokeEndLineCap" Value="Round"/>
+   <Setter Property="StrokeLineJoin" Value="Round"/><Setter Property="VerticalAlignment" Value="Center"/>
+   <Setter Property="Width" Value="16"/><Setter Property="Height" Value="16"/><Setter Property="Margin" Value="0,0,4,0"/>
+  </Style>
+  <Style TargetType="TextBlock">
+   <Setter Property="VerticalAlignment" Value="Center"/><Setter Property="Typography.NumeralAlignment" Value="Tabular"/>
+  </Style>
+ </Window.Resources>
+ <Viewbox Stretch="Uniform" StretchDirection="DownOnly" HorizontalAlignment="Center" VerticalAlignment="Center">
+  <StackPanel x:Name="Row" Orientation="Horizontal" Background="Transparent">
+   <StackPanel x:Name="SpeedGroup" Orientation="Horizontal" Background="Transparent">
+    <Path x:Name="Gauge" Data="M2.4,12.5 A6.5,6.5 0 1 1 13.6,12.5 M8,9 L11.3,5.6 M7.4,9 A0.6,0.6 0 1 0 8.6,9 A0.6,0.6 0 1 0 7.4,9"/>
+    <TextBlock x:Name="Speed"/>
+    <TextBlock x:Name="Unit" Margin="3,0,0,0" Text="t/s" FontSize="12"/>
    </StackPanel>
-   <Button x:Name="MenuButton" Grid.Column="1" Content="⋯" Background="Transparent" Foreground="#697078" BorderThickness="0" ToolTip="选择会话 / 打开详情 / 恢复贴齐"/>
-   <Button x:Name="CloseButton" Grid.Column="2" Content="×" Background="Transparent" Foreground="#697078" BorderThickness="0" ToolTip="关闭浮动细条"/>
-   <UniformGrid x:Name="MetricsGrid" Grid.Row="1" Grid.ColumnSpan="3" Columns="4" VerticalAlignment="Center" ToolTip="近期是日志采样区间速度；平均包含工具与等待。美元是 API 等值参考，* 表示部分模型未定价。">
-    <TextBlock TextAlignment="Center" Foreground="#72767D" FontSize="11"><Run Text="近期 "/><Run x:Name="RecentValue" Text="等待采样" FontSize="12" FontWeight="SemiBold" Foreground="#166B50"/><Run x:Name="RecentUnit" Text="" FontSize="10"/></TextBlock>
-    <TextBlock TextAlignment="Center" Foreground="#72767D" FontSize="11"><Run Text="平均 "/><Run x:Name="AverageValue" Text="—" FontSize="15" FontWeight="SemiBold" Foreground="#24272C"/><Run Text=" t/s" FontSize="10"/></TextBlock>
-    <TextBlock TextAlignment="Center" Foreground="#72767D" FontSize="11"><Run x:Name="RoundLabel" Text="本轮 "/><Run x:Name="RoundValue" Text="—" FontSize="15" FontWeight="SemiBold" Foreground="#24272C"/></TextBlock>
-    <TextBlock TextAlignment="Center" Foreground="#72767D" FontSize="11"><Run Text="累计 "/><Run x:Name="TotalValue" Text="—" FontSize="15" FontWeight="SemiBold" Foreground="#24272C"/></TextBlock>
-   </UniformGrid>
-   <TextBlock x:Name="MetricsText" Grid.Row="1" Grid.ColumnSpan="3" Background="White" Foreground="#72767D" FontSize="12" TextAlignment="Center" VerticalAlignment="Center" Text="等待本地采样"/>
-  </Grid>
- </Border>
+   <StackPanel x:Name="RoundGroup" Orientation="Horizontal" Margin="16,0,0,0" Background="Transparent"
+     ToolTip="本轮费用 · 尚无新用量时显示最近一轮">
+    <Path x:Name="Clock" Data="M1.5,2.6 V6 H4.9 M1.7,5.9 A6.3,6.3 0 1 1 1.9,10.5 M8,4.5 V8 L10.6,9.6"/>
+    <Path x:Name="NewChat" Visibility="Collapsed" Data="M8,2 H4 A2,2 0 0 0 2,4 V12 A2,2 0 0 0 4,14 H12 A2,2 0 0 0 14,12 V8 M6,10 L6.5,7.5 L12,2 A1.42,1.42 0 0 1 14,4 L8.5,9.5 Z"/>
+    <TextBlock x:Name="RoundCost"/>
+   </StackPanel>
+   <StackPanel x:Name="TotalGroup" Orientation="Horizontal" Margin="16,0,0,0" Background="Transparent">
+    <Path x:Name="Coins" Data="M2,4 A6,2.4 0 1 0 14,4 A6,2.4 0 1 0 2,4 M2,4 V8 C2,11.2 14,11.2 14,8 V4 M2,8 V12 C2,15.2 14,15.2 14,12 V8"/>
+    <TextBlock x:Name="TotalCost"/>
+   </StackPanel>
+  </StackPanel>
+ </Viewbox>
 </Window>
 '@
 $script:window = [Windows.Markup.XamlReader]::Load([Xml.XmlNodeReader]::new($xaml))
-$script:titleText = $window.FindName('TitleText')
-$script:modelText = $window.FindName('ModelText')
-$script:metricsText = $window.FindName('MetricsText')
-$script:recentValue = $window.FindName('RecentValue')
-$script:recentUnit = $window.FindName('RecentUnit')
-$script:averageValue = $window.FindName('AverageValue')
-$script:roundLabel = $window.FindName('RoundLabel')
-$script:roundValue = $window.FindName('RoundValue')
-$script:totalValue = $window.FindName('TotalValue')
-$script:menuButton = $window.FindName('MenuButton')
-$window.FindName('CloseButton').Add_Click({ $script:window.Close() })
+$script:parts = @{}
+foreach ($part in 'Row','SpeedGroup','Gauge','Speed','Unit','Clock','NewChat','RoundGroup','RoundCost','Coins','TotalGroup','TotalCost') {
+    $parts[$part] = $window.FindName($part)
+}
 $script:interop = [Windows.Interop.WindowInteropHelper]::new($window)
 $script:handle = $interop.EnsureHandle()
 $script:ownerHandle = [IntPtr]::Zero
-$script:pending = $null
-$script:lastRequest = [datetime]::MinValue
-$script:threads = @()
-$script:lastData = $null
-$script:dragging = $false
+$script:lastForeground = [IntPtr]::Zero
 $script:anchor = $null
-$script:anchorAt = [datetime]::MinValue
+$script:displayed = $null
+$script:pending = $null
 $script:locateJob = $null
 $script:locator = [powershell]::Create()
-$script:lastLocate = [datetime]::MinValue
-# Read geometry only; background UIA queries never block the WPF dispatcher.
-$script:locateScript = @'
+# Keep UI Automation on one background thread across position checks.
+$script:locator.Runspace.ThreadOptions = [System.Management.Automation.Runspaces.PSThreadOptions]::ReuseThread
+$script:clock = [Diagnostics.Stopwatch]::StartNew()
+$script:nextLocate = $script:nextRequest = 0
+$script:locatorCode = @'
 param([long]$owner)
-Add-Type -AssemblyName UIAutomationClient
-Add-Type -AssemblyName UIAutomationTypes
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+$ae = [System.Windows.Automation.AutomationElement]
+$ct = [System.Windows.Automation.ControlType]
+$desc = [System.Windows.Automation.TreeScope]::Descendants
+$walker = [System.Windows.Automation.TreeWalker]::RawViewWalker
+function OfType($type) { [System.Windows.Automation.PropertyCondition]::new($ae::ControlTypeProperty, $type) }
+$old = [TokenFloatNative]::SetThreadDpiAwarenessContext([IntPtr](-4))
 try {
-    $root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$owner)
-    $condition = [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::Edit)
-    foreach ($edit in $root.FindAll([System.Windows.Automation.TreeScope]::Descendants,$condition)) {
-        if ($edit.Current.ClassName -notlike 'ProseMirror*' -or $edit.Current.IsOffscreen) { continue }
-        $parent = [System.Windows.Automation.TreeWalker]::RawViewWalker.GetParent($edit)
-        if ($parent.Current.ClassName -notlike 'ComposerLayoutBody-*') { continue }
-        $r = $parent.Current.BoundingRectangle
-        if ($r.Width -gt 150 -and $r.Height -gt 30 -and $r.Height -lt 600) { return @($r.X,$r.Y,$r.Width,$r.Height) }
+    $root = $ae::FromHandle([IntPtr]$owner)
+    $doc = $root.FindFirst($desc,(OfType $ct::Document))
+    if (-not $doc) { return }
+    $title = $doc.Current.Name
+    if (-not $title) { return }
+    # An embedded browser may have a separate Document and its own text controls.
+    $editCondition = OfType $ct::Edit
+    $edit = $doc.FindFirst($desc,$editCondition)
+    if (-not $edit) { return }
+    $body = $walker.GetParent($edit)
+    if ($edit.Current.ClassName -notlike 'ProseMirror*' -or $body.Current.ClassName -notlike 'ComposerLayoutBody-*' -or $edit.Current.IsOffscreen) {
+        $body = $null
+        foreach ($candidate in $doc.FindAll($desc,$editCondition)) {
+            if ($candidate.Current.ClassName -notlike 'ProseMirror*' -or $candidate.Current.IsOffscreen) { continue }
+            $parent = $walker.GetParent($candidate)
+            if ($parent.Current.ClassName -like 'ComposerLayoutBody-*') { $body = $parent; break }
+        }
+        if (-not $body) { return }
     }
-} catch [System.Windows.Automation.ElementNotAvailableException] {
-} catch [System.Runtime.InteropServices.COMException] {
+    $condition = [System.Windows.Automation.OrCondition]::new((OfType $ct::Button),(OfType $ct::Image))
+    $items = $body.FindAll($desc,$condition)
+    $permission = $null
+    foreach ($item in $items) {
+        if ($item.Current.Name -match '^(更改权限|修改权限|完全访问|Change permissions|Full access|Permissions)$') {
+            $permission = $item.Current.BoundingRectangle
+            break
+        }
+    }
+    if (-not $permission -or $permission.IsEmpty -or $permission.Height -lt 12) { return }
+    $scale = $permission.Height / 28.0
+    $center = $permission.Y + $permission.Height / 2
+    # Stop at the first occupied control, including the context ring before the model.
+    $right = [double]::PositiveInfinity
+    foreach ($item in $items) {
+        $r = $item.Current.BoundingRectangle
+        if ($r.IsEmpty -or $r.Left -lt ($permission.Right - 1) -or $r.Top -gt $center -or $r.Bottom -lt $center) { continue }
+        $right = [Math]::Min($right, $r.Left)
+    }
+    $gap = $right - $permission.Right
+    if ([double]::IsInfinity($gap) -or $gap -lt 144*$scale -or $doc.Current.Name -cne $title) { return }
+    $width = [Math]::Min(310*$scale, $gap - 12*$scale)
+    [pscustomobject]@{
+        Owner = $owner; Title = $title; Width = [int]$width; Height = [int]$permission.Height
+        X = [int]($permission.Right + ($gap - $width)/2); Y = [int]$permission.Top
+        Narrow = $width -lt 224*$scale
+        Dark = [TokenFloatNative]::DarkAt([int]($permission.Right + 2*$scale),[int]$center)
+    }
+} finally {
+    [void][TokenFloatNative]::SetThreadDpiAwarenessContext($old)
 }
 '@
+
 $handler = [Net.Http.HttpClientHandler]::new()
 $handler.UseProxy = $false
 $script:client = [Net.Http.HttpClient]::new($handler)
-$client.Timeout = [TimeSpan]::FromSeconds(3)
-function Save-FloatingConfig { $script:config | ConvertTo-Json | Set-Content -LiteralPath $configPath }
-function Format-Rate($n) { if ($null -eq $n) { '—' } else { '{0:F1}' -f $n } }
-function Format-USD($n) { if ($null -eq $n) { '待定价' } else { '$' + ('{0:F4}' -f $n) } }
-function Render-FloatingData($data) {
-    $d = $data.selected
-    if (-not $d) {
-        $script:titleText.Text = '绑定会话不可读 · 请从 ⋯ 选择会话'
-        $script:modelText.Text = ''
-        $script:metricsText.Text = '暂无用量记录'
-        $script:metricsText.Visibility = 'Visible'
+$client.Timeout = [TimeSpan]::FromSeconds(5)
+$script:menu = [Windows.Controls.ContextMenu]::new()
+$details = [Windows.Controls.MenuItem]::new()
+$details.Header = '查看当前会话详情'
+$details.Add_Click({
+    if ($script:displayed.id) { Start-Process ('http://127.0.0.1:8767/?mode=details&thread='+$script:displayed.id) }
+})
+$close = [Windows.Controls.MenuItem]::new()
+$close.Header = '关闭状态栏'
+$close.Add_Click({ $script:window.Close() })
+[void]$menu.Items.Add($details)
+[void]$menu.Items.Add($close)
+$parts.Row.ContextMenu = $menu
+
+function Format-Cost($amount) {
+    if ($null -eq $amount) { return '…' }
+    return '$' + ([double]$amount).ToString('F2',[Globalization.CultureInfo]::InvariantCulture)
+}
+
+function Show-Readings($data, $box) {
+    $fg = if ($box.Dark) { '#F1F1F1' } else { '#202020' }
+    $muted = if ($box.Dark) { '#ABABAB' } else { '#707070' }
+    $alert = if ($box.Dark) { '#FF7676' } else { '#D1242F' }
+    $amber = if ($box.Dark) { '#FACC4D' } else { '#AA7000' }
+    $green = if ($box.Dark) { '#52D898' } else { '#10804E' }
+    $parts.Row.SetValue([Windows.Documents.TextElement]::ForegroundProperty, [Windows.Media.BrushConverter]::new().ConvertFromString($fg))
+    $parts.Coins.Stroke = $muted
+    $speedColor = switch ($data.speed_level) {
+        'fast'     { $green }
+        'low'      { $amber }
+        'critical' { $alert }
+        default    { if ($data.held) { $muted } else { $fg } }
+    }
+    $parts.Speed.Foreground = $speedColor
+    $parts.Gauge.Stroke = $parts.Unit.Foreground = if ($data.speed_level -eq 'normal') { $muted } else { $speedColor }
+    $newChat = $data.context_hint -in 'handoff','long'
+    $parts.Clock.Visibility = if ($newChat) { 'Collapsed' } else { 'Visible' }
+    $parts.NewChat.Visibility = if ($newChat) { 'Visible' } else { 'Collapsed' }
+    $parts.Clock.Stroke = if ($data.context_hint -eq 'watch') { $amber } else { $muted }
+    $parts.NewChat.Stroke = if ($data.context_hint -eq 'long') { $alert } else { $amber }
+    $parts.Speed.Text = if ($null -eq $data.rate) { '…' } else {
+        $fmt = if ($data.rate -lt 1) { 'F2' } else { 'F1' }
+        ([double]$data.rate).ToString($fmt,[Globalization.CultureInfo]::InvariantCulture)
+    }
+    $parts.RoundCost.Text = Format-Cost $data.cost_usd
+    $parts.TotalCost.Text = Format-Cost $data.total_usd
+    if ($data.partial -and $null -ne $data.total_usd) { $parts.TotalCost.Text += '*' }
+    $gap = if ($box.Narrow) { 8 } else { 16 }
+    $parts.RoundGroup.Margin = $parts.TotalGroup.Margin = [Windows.Thickness]::new($gap,0,0,0)
+    $parts.Unit.Visibility = if ($box.Narrow) { 'Collapsed' } else { 'Visible' }
+    $tip = if ($null -eq $data.rate) { '等待首次采样' } else {
+        $stamp = [DateTimeOffset]::FromUnixTimeSeconds([long][Math]::Floor($data.rate_at)).LocalDateTime.ToString('HH:mm:ss')
+        if ($data.held) { "上次采样 $stamp" } else { "输出速度 $stamp" }
+    }
+    if ($data.speed_level -eq 'critical') { $tip += ' · 连续两次低于 5 t/s' }
+    $tip += "`n≥20 绿 · 10–20 常规 · <10 黄 · 连续两次 <5 红"
+    $parts.SpeedGroup.ToolTip = $tip
+    $lines = @('本轮或最近一轮 · 标准 API 参考费用')
+    if ($null -ne $data.context_ratio) { $lines += ('窗口占用 {0:P1}' -f $data.context_ratio) }
+    if ($null -ne $data.request_input) { $lines += ('最近一次输入 {0:N0} token（含缓存）' -f $data.request_input) }
+    switch ($data.context_hint) {
+        'watch'   { $lines += '建议先保存阶段结论，便于后续交接' }
+        'handoff' { $lines += '接近窗口或长输入门槛。继续同一任务可压缩，换任务建议新建空白会话' }
+        'long'    { $lines += '最近输入超过 272,000，已按 API 长上下文价估算。可压缩或摘要后换会话' }
+    }
+    $parts.RoundGroup.ToolTip = $lines -join "`n"
+    $parts.TotalGroup.ToolTip = $box.Title + $(if ($data.partial) { ' · 累计仅含已定价模型' } else { ' · 累计 API 参考金额' })
+}
+
+function Hide-Readings {
+    if ($script:window.IsVisible) { $script:window.Hide() }
+    $script:displayed = $null
+    $script:signature = ''
+    $script:nextRequest = 0
+}
+
+function Update-Strip {
+    $now = $script:clock.ElapsedMilliseconds
+    $fg = [TokenFloatNative]::GetForegroundWindow()
+    if ($fg -eq $script:handle -or $script:menu.IsOpen) { $fg = $script:ownerHandle }
+    if ($fg -ne $script:lastForeground) {
+        $script:lastForeground = $fg
+        $script:ownerHandle = [IntPtr]::Zero
+        $script:anchor = $null
+        $script:nextLocate = 0
+        Hide-Readings
+        [uint32]$appId = 0
+        [void][TokenFloatNative]::GetWindowThreadProcessId($fg,[ref]$appId)
+        $app = Get-Process -Id $appId -ErrorAction SilentlyContinue
+        try { $isCodex = $app.ProcessName -in 'ChatGPT','Codex' }
+        finally { if ($app) { $app.Dispose() } }
+        $script:timer.Interval = if ($isCodex) { $script:activeInterval } else { $script:idleInterval }
+        if ($isCodex) {
+            $script:ownerHandle = $fg
+            $script:interop.Owner = $fg
+        }
+    }
+    if ($script:ownerHandle -eq [IntPtr]::Zero -or [TokenFloatNative]::IsIconic($fg)) {
+        if ($script:window.IsVisible) { Hide-Readings }
         return
     }
-    $t = $d.turn
-    $u = $t.usage
-    $status = switch ($t.status) { 'running' {'本轮'} 'complete' {'最近轮'} 'aborted' {'中断轮'} default {'待确认'} }
-    $effort = switch ($d.reasoning_effort) { 'none' {'无'} 'minimal' {'最低'} 'low' {'低'} 'medium' {'中'} 'high' {'高'} 'xhigh' {'极高'} 'max' {'最高'} 'ultra' {'超高'} default { if ($d.reasoning_effort) { $d.reasoning_effort } else { '待记录' } } }
-    $script:titleText.Text = $d.name
-    $script:modelText.Text = '· ' + $d.model + ' · 思考 ' + $effort
-    $script:titleText.ToolTip = $d.name + "`n" + $d.id + "`n模型与思考强度取最近本地日志设置。位于对话区顶部；拖动可微调，点击 ⋯ 恢复默认位置或切换会话。"
-    $avg = if ($t.status -eq 'unconfirmed') { $null } else { $t.rate }
-    $cost = if ($u -and $t.usage_complete) { Format-USD $t.cost_usd } else { '—' }
-    $known = @($d.models | Where-Object {$null -ne $_.cost_usd})
-    $total = if ($known.Count) { Format-USD (($known | Measure-Object cost_usd -Sum).Sum) } else { '待定价' }
-    if ($known.Count -lt @($d.models).Count) { $total += '*' }
-    $script:recentValue.Text = if ($null -eq $t.recent_rate) { if ($t.status -eq 'running') { '等待采样' } else { '暂无采样' } } else { Format-Rate $t.recent_rate }
-    $script:recentValue.FontSize = if ($null -eq $t.recent_rate) { 12 } else { 15 }
-    $script:recentUnit.Text = if ($null -eq $t.recent_rate) { '' } else { ' t/s' }
-    $script:averageValue.Text = Format-Rate $avg
-    $script:roundLabel.Text = $status + ' '
-    $script:roundValue.Text = $cost
-    $script:totalValue.Text = $total
-    $script:metricsText.Visibility = 'Collapsed'
-}
-$menuButton.Add_Click({
-    $menu = [Windows.Controls.ContextMenu]::new()
-    $detail = [Windows.Controls.MenuItem]::new(); $detail.Header = '在浏览器打开绑定会话详情'
-    $detail.Add_Click({ Start-Process ('http://127.0.0.1:8767/?thread='+$script:config.thread+'&mode=details') })
-    [void]$menu.Items.Add($detail)
-    $reset = [Windows.Controls.MenuItem]::new(); $reset.Header = '恢复对话区顶部位置'
-    $reset.Add_Click({ $script:config.offsetX = 0; $script:config.offsetY = 0; Save-FloatingConfig })
-    [void]$menu.Items.Add($reset)
-    [void]$menu.Items.Add([Windows.Controls.Separator]::new())
-    foreach ($row in $script:threads) {
-        $item = [Windows.Controls.MenuItem]::new(); $item.Header = $row.name; $item.Tag = $row.id
-        $item.IsCheckable = $true; $item.IsChecked = $row.id -eq $script:config.thread
-        $item.Add_Click({ param($sender,$event) $script:config.thread = $sender.Tag; Save-FloatingConfig; $script:lastRequest = [datetime]::MinValue; $script:titleText.Text = '正在切换绑定会话'; $script:modelText.Text = ''; $script:metricsText.Text = '等待新会话采样'; $script:metricsText.Visibility = 'Visible' })
-        [void]$menu.Items.Add($item)
-    }
-    $script:menuButton.ContextMenu = $menu
-    $menu.PlacementTarget = $script:menuButton; $menu.IsOpen = $true
-})
-$window.FindName('TitleArea').Add_MouseLeftButtonDown({
-    $script:dragging = $true
-    $script:window.DragMove()
-    $script:dragging = $false
-    $rect = [TokenFloatNative+Rect]::new(); $ownerRect = [TokenFloatNative+Rect]::new()
-    [void][TokenFloatNative]::GetWindowRect($script:handle,[ref]$rect)
-    [void][TokenFloatNative]::GetWindowRect($script:ownerHandle,[ref]$ownerRect)
-    if ($script:anchor) {
-        $scale = [TokenFloatNative]::GetDpiForWindow($script:ownerHandle)/96.0
-        $script:config.offsetX = $rect.Left-($script:anchor[0]-8*$scale)
-        $script:config.offsetY = $rect.Top-($ownerRect.Top+100*$scale)
-    }
-    Save-FloatingConfig
-})
-$timer = [Windows.Threading.DispatcherTimer]::new()
-$timer.Interval = [TimeSpan]::FromMilliseconds(250)
-$timer.Add_Tick({
-    if (-not [TokenFloatNative]::IsWindow($script:ownerHandle)) {
-        $app = Get-Process -Name ChatGPT,Codex -ErrorAction SilentlyContinue | Where-Object {$_.MainWindowHandle -ne 0} | Select-Object -First 1
-        if ($app) { $script:ownerHandle = [IntPtr]$app.MainWindowHandle; $script:interop.Owner = $script:ownerHandle; $script:anchor = $null }
-    }
+
+    # Avoid blocking rendering on UI Automation. Discard replies for an old chat.
     if ($script:locateJob -and $script:locateJob.IsCompleted) {
-        $box = @($script:locator.EndInvoke($script:locateJob))
-        if ($box.Count -eq 4) { $script:anchor = $box; $script:anchorAt = [datetime]::Now }
+        try { $box = $script:locator.EndInvoke($script:locateJob) | Select-Object -First 1 }
+        catch { $box = $null }
         $script:locateJob = $null
+        if ($box.Owner -ne $script:ownerHandle.ToInt64()) { $box = $null }
+        if (-not $box -or $box.Title -cne $script:anchor.Title) { Hide-Readings }
+        $script:anchor = $box
+        $script:anchorAt = $now
     }
-    $foreground = [TokenFloatNative]::GetForegroundWindow()
-    $active = $script:ownerHandle -ne [IntPtr]::Zero -and -not [TokenFloatNative]::IsIconic($script:ownerHandle) -and ($foreground -eq $script:ownerHandle -or $foreground -eq $script:handle -or $script:menuButton.ContextMenu.IsOpen)
-    if ($active -and -not $script:locateJob -and ([datetime]::Now-$script:lastLocate).TotalMilliseconds -ge 750) {
+    if (-not $script:locateJob -and $now -ge $script:nextLocate) {
         $script:locator.Commands.Clear()
         $script:locator.Streams.Error.Clear()
-        [void]$script:locator.AddScript($script:locateScript).AddArgument($script:ownerHandle.ToInt64())
+        [void]$script:locator.AddScript($script:locatorCode,$true).AddArgument($script:ownerHandle.ToInt64())
         $script:locateJob = $script:locator.BeginInvoke()
-        $script:lastLocate = [datetime]::Now
+        $script:nextLocate = $now + 500
     }
-    if (-not $active -or -not $script:anchor -or ([datetime]::Now-$script:anchorAt).TotalSeconds -gt 3) {
-        if ($script:window.IsVisible) { $script:window.Hide() }
-    } else {
-        if (-not $script:window.IsVisible) { $script:window.Show() }
-        if (-not $script:dragging) {
-            $scale = [TokenFloatNative]::GetDpiForWindow($script:ownerHandle)/96.0
-            $width = [int]$script:anchor[2]
-            $height = [int](54*$scale)
-            $ownerRect = [TokenFloatNative+Rect]::new(); [void][TokenFloatNative]::GetWindowRect($script:ownerHandle,[ref]$ownerRect)
-            $left = [int]($script:anchor[0]-8*$scale+$script:config.offsetX)
-            $top = [int]($ownerRect.Top+100*$scale+$script:config.offsetY)
-            $script:titleText.MaxWidth = [Math]::Max(50,$width/$scale-$script:modelText.ActualWidth-112)
-            [void][TokenFloatNative]::SetWindowPos($script:handle,[IntPtr]::Zero,$left,$top,$width,$height,0x0014)
-        }
+    $box = $script:anchor
+    if (-not $box -or $now - $script:anchorAt -gt 1500) {
+        if ($script:window.IsVisible) { Hide-Readings }
+        return
     }
     if ($script:pending -and $script:pending.IsCompleted) {
         try {
-            $data = $script:pending.GetAwaiter().GetResult() | ConvertFrom-Json
-            if ($script:requestedThread -eq $script:config.thread) { if (-not $script:config.thread -and $data.selected) { $script:config.thread = $data.selected.id; Save-FloatingConfig }; $script:lastData=$data; $script:threads=@($data.threads); Render-FloatingData $data }
-        } catch { $script:metricsText.Text = '连接中断 · 等待本地服务恢复'; $script:metricsText.Visibility = 'Visible' }
+            $reply = $script:pending.GetAwaiter().GetResult()
+            if ($script:requestedTitle -ceq $box.Title) {
+                $data = $reply | ConvertFrom-Json
+                if (-not $data.id) {
+                    Hide-Readings
+                    $script:nextRequest = $now + 600
+                } else {
+                    $script:displayed = $data
+                    $script:lastReply = $reply
+                }
+            }
+        } catch {
+            Hide-Readings
+            $script:nextRequest = $now + 800
+        }
         $script:pending = $null
     }
-    if (-not $script:pending -and ([datetime]::Now-$script:lastRequest).TotalMilliseconds -ge 500) {
-        $script:requestedThread = $script:config.thread
-        $script:pending = $script:client.GetStringAsync('http://127.0.0.1:8767/api?thread='+[uri]::EscapeDataString($script:requestedThread))
-        $script:lastRequest = [datetime]::Now
+    if (-not $script:pending -and $now -ge $script:nextRequest) {
+        $script:requestedTitle = $box.Title
+        $script:pending = $script:client.GetStringAsync('http://127.0.0.1:8767/api/status?title='+[uri]::EscapeDataString($box.Title))
+        $script:nextRequest = $now + 200
+    }
+    if (-not $script:displayed) { return }
+    $signature = "$($box.X),$($box.Y),$($box.Width),$($box.Height),$($box.Dark),$($box.Narrow),$script:lastReply"
+    if ($signature -ne $script:signature -or -not $script:window.IsVisible) {
+        Show-Readings $script:displayed $box
+        if (-not $script:window.IsVisible) {
+            [TokenFloatNative]::Place($script:handle,$box.X,$box.Y,$box.Width,$box.Height)
+            $script:window.Show()
+        }
+        [TokenFloatNative]::Place($script:handle,$box.X,$box.Y,$box.Width,$box.Height)
+        $script:signature = $signature
+    }
+}
+
+$timer = [Windows.Threading.DispatcherTimer]::new()
+$script:activeInterval = [TimeSpan]::FromMilliseconds(50)
+$script:idleInterval = [TimeSpan]::FromMilliseconds(250)
+$timer.Interval = $script:activeInterval
+$timer.Add_Tick({
+    try { Update-Strip }
+    catch {
+        Hide-Readings
+        if (-not $script:reportedError) {
+            $_.Exception.Message + ' ' + $_.ScriptStackTrace | Set-Content (Join-Path $runtime 'floating-error.log')
+            $script:reportedError = $true
+        }
     }
 })
-$window.Add_Closed({ $timer.Stop(); Save-FloatingConfig; if ($script:locator) { $script:locator.Stop(); $script:locator.Dispose() }; $script:client.Dispose(); $mutex.ReleaseMutex(); $mutex.Dispose(); [Windows.Threading.Dispatcher]::CurrentDispatcher.InvokeShutdown() })
+$window.Add_Closed({
+    $timer.Stop()
+    $script:locator.Stop()
+    $script:locator.Dispose()
+    $script:client.Dispose()
+    $mutex.ReleaseMutex()
+    $mutex.Dispose()
+    [Windows.Threading.Dispatcher]::CurrentDispatcher.InvokeShutdown()
+})
 $PID | Set-Content (Join-Path $runtime 'floating-status.pid')
 $timer.Start()
 [Windows.Threading.Dispatcher]::Run()

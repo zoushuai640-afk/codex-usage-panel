@@ -24,7 +24,7 @@ body.compact #compact-status{display:block;border:1px solid #34594d;border-radiu
   <div class="line"><strong id="mini-name" title="">等待本地数据</strong><button id="switch-thread" type="button" aria-expanded="false">切换会话</button></div>
   <div class="mini-meta"><span id="mini-model">—</span><span id="mini-state">等待采样</span></div>
   <div class="mini-metrics">
-   <div><span>近期 token/s</span><b id="mini-rate">—</b></div>
+   <div><span id="mini-rate-label">近期 token/s</span><b id="mini-rate">—</b></div>
    <div><span>平均 token/s</span><b id="mini-average">—</b></div>
    <div><span id="mini-cost-label">本轮美元</span><b id="mini-cost">—</b></div>
    <div><span>累计美元</span><b id="mini-total-cost">—</b></div>
@@ -77,16 +77,25 @@ function applyMode(){
  document.body.classList.remove('show-picker');$('switch-thread').setAttribute('aria-expanded','false');
  const url=new URL(location.href);url.searchParams.set('mode',compact?'compact':'details');history.replaceState(null,'',url);
 }
+function contextNote(s){
+ const note=({watch:'建议保存阶段结论',handoff:'建议压缩上下文或摘要后新建会话',long:'本次按 API 长上下文价估算，建议压缩或摘要后新建会话'})[s.context_hint];
+ return [s.request_input==null?'':'最近一次输入 '+fmt(s.request_input)+' token（含缓存）',note].filter(Boolean).join(' · ');
+}
 function renderCompact(d){
- const t=d.turn||{}, u=t.usage, known=(d.models||[]).filter(r=>r.cost_usd!=null), all=d.models||[];
+ const t=d.turn||{}, u=t.usage, s=d.strip||{};
  set('mini-name',d.name);$('mini-name').title=d.name+' · '+d.id;set('mini-model',d.model||'模型未记录');
  set('mini-state',({running:'进行中',unconfirmed:'状态待确认',complete:'最近一轮已完成',aborted:'最近一轮已中断'})[t.status]||'暂无轮次');
- set('mini-rate',t.recent_rate==null?'—':t.recent_rate.toFixed(1));set('mini-average',t.status!=='unconfirmed'&&t.rate!=null?t.rate.toFixed(1):'—');
- $('mini-rate').title=t.recent_rate_at?'最近采样 '+clock(t.recent_rate_at):'等待近期有效采样；历史速度不会作为当前速度显示';
- set('mini-cost-label',t.status==='running'?'本轮美元':'最近轮美元');
- set('mini-cost',u&&t.usage_complete?money(t.cost_usd):'—');
- set('mini-total-cost',known.length?money(known.reduce((sum,r)=>sum+r.cost_usd,0))+(known.length<all.length?'*':''):'待定价');
- $('mini-total-cost').title=known.length<all.length?'部分模型缺少单价，只显示已定价部分':'当前主对话累计 API 美元参考，不合并子 agent';
+ set('mini-rate-label',s.held?'上次采样 t/s':'近期 token/s');
+ set('mini-rate',s.rate==null?'…':s.rate.toFixed(s.rate<1?2:1));set('mini-average',t.status!=='unconfirmed'&&t.rate!=null?t.rate.toFixed(1):'—');
+ $('mini-rate').style.color=({fast:'#52d898',low:'#facc4d',critical:'#ff7676'})[s.speed_level]||(s.held?'var(--muted)':'var(--text)');
+ $('mini-rate').title=s.rate_at?'最近采样 '+clock(s.rate_at)+' · ≥20 绿 · 10–20 常规 · <10 黄 · 连续两次 <5 红':'等待首次采样';
+ const usd=n=>n==null?'…':'$'+n.toFixed(2);
+ set('mini-cost-label',({watch:'准备交接',handoff:'建议精简上下文',long:'长上下文价'})[s.context_hint]||(t.status==='running'&&u?'本轮美元':'最近轮美元'));
+ $('mini-cost-label').style.color=s.context_hint==='long'?'#ff7676':s.context_hint?'#facc4d':'';
+ $('mini-cost-label').title=$('mini-cost').title='本轮或最近一轮 API 参考费用 · '+contextNote(s);
+ set('mini-cost',usd(s.cost_usd));
+ set('mini-total-cost',usd(s.total_usd)+(s.partial&&s.total_usd!=null?'*':''));
+ $('mini-total-cost').title=s.partial?'部分模型缺少单价，只显示已定价部分':'当前主对话累计 API 美元参考，不合并子 agent';
  set('mini-tokens','输入 '+short(u?.input_tokens)+' · 缓存 '+short(u?.cached_input_tokens)+' · 输出 '+short(u?.output_tokens));
  set('mini-sample',d.sample_at?clock(d.sample_at):'等待采样');
 }
@@ -112,8 +121,9 @@ function render(data){
  document.title='用量 · '+d.name;set('name',d.name);set('model',d.model||'模型未记录');
  const u=d.usage||{};set('total',fmt(u.total_tokens));set('input',fmt(u.input_tokens));set('cached',fmt(u.cached_input_tokens));set('output',fmt(u.output_tokens));
  const ratio=d.context_ratio;set('context',ratio==null?(d.compacted?'待新采样':'—'):(ratio*100).toFixed(1)+'%');
- $('fill').style.width=(ratio==null?0:Math.min(100,ratio*100))+'%';$('fill').style.background=ratio>=.85?'#ff967c':ratio>=.7?'#ffc476':'var(--accent)';
- set('context-detail',fmt(d.context_used)+' / '+fmt(d.context_window)+' token');
+ const hint=d.strip?.context_hint;
+ $('fill').style.width=(ratio==null?0:Math.min(100,ratio*100))+'%';$('fill').style.background=hint==='long'?'#ff7676':hint?'#facc4d':'var(--accent)';
+ set('context-detail',[ratio==null?'':fmt(d.context_used)+' / '+fmt(d.context_window)+' token',contextNote(d.strip||{})].filter(Boolean).join(' · '));
  renderTurn(d);renderModels(data);renderCompact(d);
  const prev=(d.history||[]).find(t=>t.status==='complete'),uPrev=prev?.usage;
  set('prev-status',!prev?'待采样':prev.usage_complete?'最近已完成':'计数不完整');
@@ -128,7 +138,7 @@ function render(data){
 async function poll(){
  if(inFlight)return;inFlight=true;const requested=selected;
  try{const response=await fetch('/api'+(requested?'?thread='+encodeURIComponent(requested):''),{cache:'no-store',signal:AbortSignal.timeout(15000)});const data=await response.json();if(!response.ok)throw new Error(data.error||'读取失败');if(requested!==selected)return;render(data);set('updated','已刷新 '+clock(data.now));$('connection').style.background='var(--accent)'}
- catch(e){$('error').classList.remove('hidden');set('error','连接中断，显示的是上次采样。请重新运行“启动面板.ps1”。');set('updated','连接中断 · 数据未更新');$('connection').style.background='var(--warn)'}
+ catch(e){$('error').classList.remove('hidden');set('error','连接中断，显示的是上次采样。请重新运行“start-panel.ps1”。');set('updated','连接中断 · 数据未更新');$('connection').style.background='var(--warn)'}
  finally{inFlight=false}
 }
 $('model-scope').addEventListener('change',()=>{if(lastData)renderModels(lastData)});

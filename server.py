@@ -16,7 +16,7 @@ import threading
 import time
 from urllib.parse import parse_qs, urlsplit
 from quota import QuotaReader
-from pricing import cost_usd
+from pricing import LONG_INPUT_LIMIT, RATES, cost_usd
 
 APP_ID = "codex-token-panel-v1"
 ROOT = Path(__file__).resolve().parent
@@ -90,7 +90,10 @@ class Rollout:
         self.model = None
         self.reasoning_effort = None
         self.usage = None
+        self.forked = False
+        self.inherited = None
         self.last_usage = {}
+        self.last_usage_model = None
         self.context = None
         self.sample_at = None
         self.event_at = None
@@ -100,15 +103,24 @@ class Rollout:
         self.error = None
         self.limits = None
         self.limits_at = None
-        self.output_samples = deque(maxlen=2)
+        self.speed_anchor = None
+        self.latest_speed = None
+        self.low_streak = 0
+        self.previous_rate = None
         self.by_model = {}
 
     def consume(self, record):
         kind, p = record.get("type"), record.get("payload", {})
         if not isinstance(p, dict):
             return
+        if kind == "session_meta":
+            self.forked = bool(p.get("forked_from_id"))
+            return
         when = timestamp(record.get("timestamp"))
         self.event_at = when or self.event_at
+        if kind == "compacted":
+            self.compacted = True
+            return
         if kind == "turn_context":
             self.model = p.get("model") or self.model
             self.reasoning_effort = p.get("effort") or p.get("reasoning_effort")
@@ -127,19 +139,38 @@ class Rollout:
             self.model = settings.get("model") or self.model
             self.reasoning_effort = settings.get("reasoning_effort")
         elif event == "task_started":
-            self.output_samples.clear()
             baseline = self.usage.get("output_tokens") if self.usage is not None else 0
             self.turn = {"id": p.get("turn_id"), "started_at": when or timestamp(p.get("started_at")),
                          "model": self.model, "baseline_output": baseline,
                          "status": "running", "duration_ms": None, "ttft_ms": None,
                          "output_tokens": None, "rate": None, "usage": None, "cost_usd": 0.0,
                          "usage_complete": True}
+            # The first sample includes time waiting for the initial response.
+            self.speed_anchor = (self.turn["started_at"], baseline)
+            self.low_streak = 0
+            prev = next((t for t in reversed(self.history) if t["status"] == "complete"), None)
+            self.previous_rate = prev["rate"] if prev and prev.get("usage_complete") else None
             self.context = p.get("model_context_window") or self.context
         elif event == "token_count" and isinstance(p.get("info"), dict):
             info = p["info"]
             total = info.get("total_token_usage")
             if not isinstance(total, dict):
                 return
+            last = info.get("last_token_usage") or {}
+            # A fork can start with the parent's cumulative counters. Only the
+            # first request's own input is eligible for the long-context tariff.
+            if (self.forked and self.usage is None and
+                    0 < last.get("total_tokens", 0) < total.get("total_tokens", 0)
+                    and "output_tokens" in last and "input_tokens" in last):
+                inherited = {k: total.get(k, 0) - last.get(k, 0) for k in TOKEN_KEYS}
+                if min(inherited.values()) >= 0:
+                    self.inherited = inherited
+            if self.inherited:
+                adjusted = {k: total.get(k, 0) - self.inherited[k] for k in TOKEN_KEYS}
+                if min(adjusted.values()) >= 0:
+                    total = adjusted
+                else:
+                    self.inherited = None  # counters restarted
             previous = (self.usage or {}).get("output_tokens")
             current = total.get("output_tokens")
             delta = {k: total.get(k, 0) - (self.usage or {}).get(k, 0) for k in TOKEN_KEYS}
@@ -161,12 +192,23 @@ class Rollout:
                     old_cost = self.turn.get("cost_usd")
                     self.turn["cost_usd"] = old_cost + cost if old_cost is not None and cost is not None else None
             if self.turn and self.turn.get("status") == "running" and when is not None and current is not None:
-                if self.output_samples and current < self.output_samples[-1][1]:
-                    self.output_samples.clear()
-                if not self.output_samples or when > self.output_samples[-1][0]:
-                    self.output_samples.append((when, current))
+                start, count = self.speed_anchor
+                if count is None or start is None or current < count:
+                    self.speed_anchor = (when, current)
+                    self.latest_speed = None
+                    self.low_streak = 0
+                elif current > count and when >= start:
+                    # Repeated counter snapshots must not shorten an interval. Slow
+                    # requests (even >60 s) are useful measurements too.
+                    if when > start:
+                        rate = (current - count) / (when - start)
+                        self.low_streak = self.low_streak + 1 if rate < 5 else 0
+                        self.latest_speed = (rate, when)
+                        self.turn["speed_at"] = when
+                    self.speed_anchor = (when, current)
             self.usage = dict(total)
-            self.last_usage = info.get("last_token_usage") or {}
+            self.last_usage = last
+            self.last_usage_model = self.model
             self.context = info.get("model_context_window") or self.context
             self.sample_at = when
             self.compacted = False
@@ -204,7 +246,8 @@ class Rollout:
                     if not line.endswith(b"\n"):
                         break  # An in-flight JSON record is retried on the next poll.
                     self.offset += len(line)
-                    if b'"event_msg"' not in line and b'"turn_context"' not in line:
+                    if (b'"event_msg"' not in line and b'"turn_context"' not in line
+                            and b'"session_meta"' not in line and b'"compacted"' not in line):
                         continue
                     try:
                         self.consume(json.loads(line))
@@ -214,11 +257,57 @@ class Rollout:
         except OSError:
             self.error = "本地日志暂不可读；下次刷新重试"
 
-    def snapshot(self, now):
-        self.refresh()
-        last = getattr(self, "last_usage", {})
-        used = last.get("total_tokens")
-        ratio = used / self.context if used is not None and self.context and not self.compacted else None
+    def context_hint(self):
+        # Remaining window space and API input pricing use different numerators.
+        if self.compacted:
+            return {"context_hint": None, "context_ratio": None, "request_input": None}
+        used = self.last_usage.get("total_tokens")
+        ratio = used / self.context if self.context and used is not None else None
+        # Compaction writes a window estimate with zero input/output and no request.
+        inp = self.last_usage.get("input_tokens") or None
+        priced = self.last_usage_model in RATES and inp is not None
+        hint = None
+        if priced and inp > LONG_INPUT_LIMIT:
+            hint = "long"
+        elif (ratio or 0) >= .90 or (priced and inp >= .90 * LONG_INPUT_LIMIT):
+            hint = "handoff"
+        elif (ratio or 0) >= .80:
+            hint = "watch"
+        return {"context_hint": hint, "context_ratio": ratio, "request_input": inp}
+
+    def strip(self, now):
+        """Metrics for the active conversation only. Call after refresh()."""
+        turn = self.turn or {}
+        rate, at = self.latest_speed or (None, None)
+        current = at is not None and at == turn.get("speed_at")
+        previous = self.previous_rate
+        # Count actual log intervals, never HTTP polls. A single tool wait can
+        # take minutes, so require consecutive lows before turning red.
+        speed_level = "normal"
+        if current:
+            if self.low_streak >= 2:
+                speed_level = "critical"
+            elif rate < 10:
+                speed_level = "low"
+            elif rate >= 20:
+                speed_level = "fast"
+        held = not current or turn.get("status") != "running" or now - at > 30
+        # Until the first billable event, retain the last round with usage.
+        recent = turn if turn.get("usage") else next(
+            (t for t in reversed(self.history) if t.get("usage")), {})
+        amounts = [m["cost_usd"] for m in self.by_model.values() if m["cost_usd"] is not None]
+        return {"rate": rate, "rate_at": at, "held": held, "slow": speed_level == "critical",
+                "speed_level": speed_level, **self.context_hint(),
+                "previous_rate": previous,
+                "cost_usd": recent.get("cost_usd") if recent.get("usage_complete") else None,
+                "total_usd": sum(amounts) if amounts else None,
+                "partial": len(amounts) != len(self.by_model)}
+
+    def snapshot(self, now, *, refresh=True):
+        if refresh:
+            self.refresh()
+        strip = self.strip(now)
+        used = self.last_usage.get("total_tokens") if not self.compacted else None
         turn = dict(self.turn) if self.turn else None
         if turn and turn.get("status") == "running":
             start = turn.get("started_at")
@@ -230,13 +319,13 @@ class Rollout:
         if turn:
             turn["recent_rate"] = None
             turn["recent_rate_at"] = None
-            if turn.get("status") == "running" and len(self.output_samples) == 2:
-                (first_time, first), (last_time, last) = self.output_samples
-                if 0 < last_time - first_time <= 60 and 0 <= now - last_time <= 30:
-                    turn["recent_rate"] = (last - first) / (last_time - first_time)
-                    turn["recent_rate_at"] = last_time
+            if turn.get("status") == "running" and self.latest_speed:
+                rate, at = self.latest_speed
+                if at == turn.get("speed_at") and 0 <= now - at <= 30:
+                    turn["recent_rate"], turn["recent_rate_at"] = rate, at
         return {"usage": self.usage, "context_used": used, "context_window": self.context,
-                "context_ratio": ratio, "compacted": self.compacted, "sample_at": self.sample_at,
+                "strip": strip,
+                "context_ratio": strip["context_ratio"], "compacted": self.compacted, "sample_at": self.sample_at,
                 "event_at": self.event_at, "turn": turn, "history": list(reversed(self.history)),
                 "model": self.model, "reasoning_effort": self.reasoning_effort,
                 "models": list(self.by_model.values()), "error": self.error}
@@ -260,44 +349,59 @@ class Store:
                               "WHERE archived=0 AND source NOT LIKE '%subagent%' ORDER BY updated_at DESC").fetchall()
         return [dict(row) for row in rows]
 
+    def read_log(self, row):
+        path = canonical(row["rollout_path"])
+        if not path.is_relative_to(self.home):
+            return None
+        key = str(path)
+        if key not in self.logs:
+            self.logs[key] = Rollout(path)
+        log = self.logs[key]
+        log.refresh()
+        return log if not log.error and log.usage is not None else None
+
+    def status(self, title):
+        # The visible Electron document title is independent of background activity.
+        # Never choose a different conversation merely because it was updated last.
+        if not title or not title.strip():
+            return None
+        with closing(self.connect()) as db:
+            matches = db.execute(
+                "SELECT id, rollout_path FROM threads WHERE archived=0 "
+                "AND source NOT LIKE '%subagent%' AND coalesce(nullif(name,''),title)=? LIMIT 2",
+                (title,)).fetchall()
+        if len(matches) != 1:
+            return None
+        row = matches[0]
+        log = self.read_log(row)
+        return {"id": row["id"], **log.strip(time.time())} if log else None
+
     def snapshot(self, selected):
-        rows = []
+        # Reuse one read per conversation across the list, chart and weekly window.
+        rows, readable = [], {}
         for row in self.threads():
-            path = canonical(row["rollout_path"])
-            if path.is_relative_to(self.home):
-                log = self.logs.setdefault(str(path), Rollout(path))
-                log.refresh()
-                if not log.error and log.usage is not None:
-                    rows.append(row)
+            log = self.read_log(row)
+            if log:
+                rows.append(row)
+                readable[row["id"]] = log
         public = [{"id": r["id"], "name": r["name"] or r["title"] or "未命名对话",
                    "model": r["model"], "updated_at": r["updated_at"]} for r in rows]
         chosen = next((r for r in rows if r["id"] == selected), None) if selected else next(iter(rows), None)
         data = None
         if chosen:
-            path = canonical(chosen["rollout_path"])
-            if not path.is_relative_to(self.home):
-                raise ValueError("日志路径不在本机 Codex 数据目录内")
-            key = str(path)
-            if key not in self.logs:
-                self.logs[key] = Rollout(path)
-            data = self.logs[key].snapshot(time.time())
+            data = readable[chosen["id"]].snapshot(time.time(), refresh=False)
             data.update(id=chosen["id"], name=chosen["name"] or chosen["title"] or "未命名对话")
             data["model"] = data["model"] or chosen["model"]
         weekly = None
-        for row in rows:
-            path = canonical(row["rollout_path"])
-            if not path.is_relative_to(self.home):
-                continue
-            log = self.logs.setdefault(str(path), Rollout(path))
-            log.refresh()
+        for log in readable.values():
             for window in (log.limits or {}).get("primary"), (log.limits or {}).get("secondary"):
                 if window and window.get("window_minutes") == 10080:
                     if weekly is None or (log.limits_at or 0) > (weekly["sample_at"] or 0):
                         weekly = {**window, "sample_at": log.limits_at}
         quota = {"status": "disabled", "rows": []}
         model_totals = {}
-        for row in rows:
-            for model, usage in self.logs[str(canonical(row["rollout_path"]))].by_model.items():
+        for log in readable.values():
+            for model, usage in log.by_model.items():
                 bucket = model_totals.setdefault(model, {"model": model, **dict.fromkeys(TOKEN_KEYS, 0), "cost_usd": 0.0})
                 for k in TOKEN_KEYS:
                     bucket[k] += usage[k]
@@ -326,6 +430,10 @@ def handler(store):
             try:
                 if url.path == "/health":
                     body, mime = json.dumps({"app": APP_ID, "pid": os.getpid()}).encode(), "application/json"
+                elif url.path == "/api/status":
+                    with snapshot_lock:
+                        data = store.status(parse_qs(url.query).get("title", [None])[0])
+                    body, mime = json.dumps(data).encode(), "application/json"
                 elif url.path == "/api":
                     with snapshot_lock:
                         data = store.snapshot(parse_qs(url.query).get("thread", [None])[0])
